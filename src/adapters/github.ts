@@ -2,7 +2,9 @@ import { z } from "zod";
 import { adoptSourceBudget, budgetDeadlineMs, budgetExhausted, budgetExhaustedError, budgetRemainingMs } from "../lib/budget.ts";
 import { GITHUB_GRAPHQL_BATCH, GITHUB_GRAPHQL_URL, GITHUB_RUN_BATCH, MAX_RATE_LIMIT_WAIT_MS, runBatchSize } from "../lib/config.ts";
 import { computeCoverage, freshFetchedShare } from "../lib/coverage.ts";
+import { utcDateString } from "../lib/dates.ts";
 import { HttpError } from "../lib/http.ts";
+import { previousSnapshotDate, readSourceRows } from "../lib/io.ts";
 import { appIdFromIdentity, type GithubRepoRef } from "../lib/matching.ts";
 import type { SleepFn } from "../lib/retry.ts";
 import {
@@ -21,6 +23,7 @@ import {
   persistLastFetched,
   persistUnresolved,
   resumeDailyDueKeys,
+  type Checkpoint,
 } from "../lib/rolling.ts";
 import { planExistingRefetch } from "../lib/refetch-coverage.ts";
 import { emptySourceRow, withObservation, type SourceRow } from "../lib/schema.ts";
@@ -204,6 +207,113 @@ function refFromKey(key: string): GithubRepoRef | undefined {
   return { owner, repo };
 }
 
+/** Replay a saved snapshot row. Stars stay the stored value; this is not a fetch. */
+function savedGithubCacheItem(row: SourceRow): Record<string, unknown> | null {
+  if (typeof row.stars !== "number") {
+    return null;
+  }
+  const ref = refFromKey(row.source_id);
+  if (!ref) {
+    return null;
+  }
+  return {
+    nameWithOwner: row.name || `${ref.owner}/${ref.repo}`,
+    url: row.homepage ?? row.repo_url ?? `https://github.com/${ref.owner}/${ref.repo}`,
+    stargazerCount: row.stars,
+    forkCount: row.forks ?? 0,
+    pushedAt: row.pushed_at,
+    updatedAt: row.pushed_at,
+    isArchived: row.status === "archived",
+    isFork: row.fork === true,
+    issues: { totalCount: row.open_issues ?? 0 },
+  };
+}
+
+function readGithubRows(dataDir: string, date: string): SourceRow[] {
+  try {
+    return readSourceRows(date, dataDir).filter((row) => row.source === "github" && row.source_id);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * `--if-incomplete` skips the catalogs that fill `discovered.githubRepos`.
+ * Without this restore, GitHub sees zero keys, returns no rows, and the
+ * late-replace guard refuses the day (`github fresh N -> 0`).
+ *
+ * The key set is today's checkpoint (the remainder and the rows already
+ * walked), keys fetched today, and today's saved GitHub rows. Yesterday's
+ * rows only fill a missing cache payload for one of those keys. They are
+ * not added as new due work, and no fetch stamp is invented.
+ */
+function restoreGithubReposForResume(
+  ctx: CollectContext,
+  checkpoint: Checkpoint | null,
+  cache: Record<string, unknown>,
+  lastFetched: Record<string, string>,
+): void {
+  const keys = new Set<string>();
+  const sameDayCheckpoint = checkpoint?.snapshotDate === ctx.snapshotDate ? checkpoint : null;
+  if (sameDayCheckpoint) {
+    for (const key of sameDayCheckpoint.dueKeys) {
+      if (key) {
+        keys.add(key);
+      }
+    }
+  }
+  for (const [key, stamp] of Object.entries(lastFetched)) {
+    if (key && stamp.slice(0, 10) === ctx.snapshotDate) {
+      keys.add(key);
+    }
+  }
+  const savedByKey = new Map<string, SourceRow>();
+  for (const row of readGithubRows(ctx.dataDir, ctx.snapshotDate)) {
+    keys.add(row.source_id);
+    savedByKey.set(row.source_id, row);
+  }
+  const priorDate = previousSnapshotDate(ctx.snapshotDate, ctx.dataDir);
+  if (priorDate) {
+    for (const row of readGithubRows(ctx.dataDir, priorDate)) {
+      if (keys.has(row.source_id) && !savedByKey.has(row.source_id)) {
+        savedByKey.set(row.source_id, row);
+      }
+    }
+  }
+
+  for (const key of keys) {
+    const ref = refFromKey(key);
+    if (!ref) {
+      continue;
+    }
+    const slug = `${ref.owner}/${ref.repo}`;
+    if (!ctx.discovered.githubRepos.has(slug)) {
+      ctx.discovered.githubRepos.set(slug, ref);
+    }
+    const saved = savedByKey.get(slug) ?? savedByKey.get(key);
+    if (saved && cache[slug] == null) {
+      const item = savedGithubCacheItem(saved);
+      if (item) {
+        cache[slug] = item;
+      }
+    }
+    if (
+      saved &&
+      !lastFetched[slug] &&
+      saved.carried_forward !== true &&
+      saved.fetched_at &&
+      saved.fetched_at.slice(0, 10) === ctx.snapshotDate
+    ) {
+      lastFetched[slug] = saved.fetched_at;
+    }
+  }
+  ctx.log.info("github restored repos for resume", {
+    keys: ctx.discovered.githubRepos.size,
+    checkpoint: Boolean(sameDayCheckpoint),
+    nextIndex: sameDayCheckpoint?.nextIndex,
+  });
+}
+
 function recordsFromCache(
   snapshotDate: string,
   keys: string[],
@@ -236,11 +346,14 @@ export const githubAdapter: SourceAdapter = {
   kind: "enrichment",
   async collect(ctx: CollectContext): Promise<SourceResult> {
     const token = githubStatsToken(ctx.env);
-    const repos = [...ctx.discovered.githubRepos.entries()];
-    const allKeys = repos.map(([key]) => key);
     const lastFetched = loadLastFetched(ctx.dataDir, "github");
     const cache = loadEntityCache(ctx.dataDir, "github");
     const checkpoint = loadCheckpoint(ctx.dataDir, "github");
+    if (ctx.discovered.githubRepos.size === 0) {
+      restoreGithubReposForResume(ctx, checkpoint, cache, lastFetched);
+    }
+    const repos = [...ctx.discovered.githubRepos.entries()];
+    const allKeys = repos.map(([key]) => key);
     const { dueKeys: unorderedDue, resumed } = resumeDailyDueKeys(allKeys, lastFetched, ctx.snapshotDate, checkpoint);
     const unresolvedMap = loadUnresolved(ctx.dataDir, "github");
     const allKeySet = new Set(allKeys);
@@ -291,6 +404,7 @@ export const githubAdapter: SourceAdapter = {
       }
       persistUnresolved(ctx.dataDir, "github", nextUnresolved);
       const nextIndex = checkpointNextIndex(dueKeys, lastFetched, ctx.snapshotDate, fetchedAt);
+      const sameDayCheckpoint = checkpoint?.snapshotDate === ctx.snapshotDate ? checkpoint : null;
       if (input.truncated && nextIndex < dueKeys.length) {
         persistCheckpoint(ctx.dataDir, "github", {
           snapshotDate: ctx.snapshotDate,
@@ -298,6 +412,9 @@ export const githubAdapter: SourceAdapter = {
           nextIndex,
           startedAt: checkpoint?.startedAt ?? fetchedAt,
         });
+      } else if (allKeys.length === 0 && sameDayCheckpoint && sameDayCheckpoint.dueKeys.length > 0) {
+        // An empty catalog is not a finished pass. Keep the checkpoint so a
+        // later run can still resume the remainder.
       } else {
         clearCheckpoint(ctx.dataDir, "github");
       }
@@ -374,7 +491,29 @@ export const githubAdapter: SourceAdapter = {
     let fetchedThisRun = 0;
     let processed = 0;
     let truncated = false;
+    let midnightStopped = false;
     let stoppedAt: SourceResult["stoppedAt"];
+    const wallNow = ctx.wallNow ?? (() => ctx.now);
+    const pastMidnight = (): boolean => utcDateString(wallNow()) !== ctx.snapshotDate;
+    const noteMidnight = (where: string): void => {
+      truncated = true;
+      if (midnightStopped) {
+        return;
+      }
+      midnightStopped = true;
+      stoppedAt = sourceStoppedAt(
+        "github",
+        new Error(`github stopped at UTC midnight; snapshot date ${ctx.snapshotDate} (${where})`),
+      );
+      ctx.log.warn("github UTC date changed; persisting checkpoint", {
+        where,
+        snapshotDate: ctx.snapshotDate,
+        wallDate: utcDateString(wallNow()),
+        processed,
+        due: dueKeys.length,
+        fetchedThisRun,
+      });
+    };
     const dueRefs = dueKeys
       .map((key) => ctx.discovered.githubRepos.get(key))
       .filter((ref): ref is GithubRepoRef => Boolean(ref));
@@ -382,6 +521,10 @@ export const githubAdapter: SourceAdapter = {
 
     try {
       for (const [index, batch] of batches.entries()) {
+        if (pastMidnight()) {
+          noteMidnight("before batch");
+          break;
+        }
         if (budgetExhausted(budget)) {
           truncated = true;
           stoppedAt = sourceStoppedAt("github", budgetExhaustedError(budget, "before batch"));
@@ -410,6 +553,11 @@ export const githubAdapter: SourceAdapter = {
             body: JSON.stringify({ query: buildGithubGraphqlQuery(batch) }),
           }),
         );
+        // A response that lands on the next UTC date is not a Dec-7 observation.
+        if (pastMidnight()) {
+          noteMidnight("graphql response");
+          break;
+        }
         const errors = payload.errors ?? [];
         const unresolved = errors.filter(isUnresolvedRepositoryError);
         const otherErrors = errors.filter((error) => !isUnresolvedRepositoryError(error));
