@@ -1452,6 +1452,76 @@ describe("collect resilience", () => {
     }
   });
 
+  it("refuses when any core source loses fresh rows it really fetched", async () => {
+    const cores = ["mcp-registry", "github", "npm"] as const;
+    for (const dropped of cores) {
+      const improved = cores.find((name) => name !== dropped)!;
+      const dataDir = mkdtempSync(join(tmpdir(), `radar-core-drop-${dropped}-`));
+      const date = "2026-12-07";
+      const at = "2026-12-07T01:20:00.000Z";
+      const later = "2026-12-07T08:47:00.000Z";
+      const rows = [...freshRows(dropped, 2, date, at), ...freshRows(improved, 1, date, at)];
+      const manifest: SnapshotManifest = {
+        snapshotDate: date,
+        collectedAt: at,
+        appCount: rows.length,
+        sourceRowCount: rows.length,
+        partial: true,
+        sources: [
+          { source: dropped, rowCount: 2, skipped: false, truncated: true, collectedAt: at, freshTodayCount: 2 },
+          { source: improved, rowCount: 1, skipped: false, truncated: true, collectedAt: at, freshTodayCount: 1 },
+        ],
+      };
+      writeNormalized(date, rows, mergeApps(date, rows), manifest, dataDir);
+      const before = readFileSync(join(dataDir, "normalized", date, "manifest.json"), "utf8");
+      const warnings: string[] = [];
+      const originals = new Map(adapters.map((adapter) => [adapter.name, adapter.collect]));
+      for (const adapter of adapters) {
+        if (adapter.name !== dropped && adapter.name !== improved) {
+          continue;
+        }
+        const count = adapter.name === dropped ? 0 : 3;
+        adapter.collect = async () => stubResult(adapter.name, freshRows(adapter.name, count, date, later), later);
+      }
+      try {
+        const outcome = await collect({
+          date,
+          dataDir,
+          now: new Date(later),
+          force: false,
+          sources: [dropped, improved],
+          env: {},
+          http: createHttpClient({
+            fetchImpl: async () => {
+              throw new Error("stubbed sources must not fetch");
+            },
+            maxRetries: 0,
+          }),
+          log: {
+            info() {},
+            warn(message) {
+              warnings.push(message);
+            },
+            error() {},
+          },
+          sourceAttempts: 1,
+          sleep: async () => {},
+        });
+        expect(outcome.wrote, dropped).toBe(false);
+        expect(warnings.join("\n"), dropped).toMatch(new RegExp(`blocked by ${dropped} fresh 2 -> 0`));
+        expect(readFileSync(join(dataDir, "normalized", date, "manifest.json"), "utf8"), dropped).toBe(before);
+        expect(freshRowCount(readSourceRows(date, dataDir).filter((row) => row.source === dropped)), dropped).toBe(2);
+      } finally {
+        for (const adapter of adapters) {
+          const original = originals.get(adapter.name);
+          if (original) {
+            adapter.collect = original;
+          }
+        }
+      }
+    }
+  });
+
   it("writes the Nov 26 snapshot when saved pypi fresh rows would drop and npm improves, so the chain can dispatch", async () => {
     const dataDir = mkdtempSync(join(tmpdir(), "radar-nov26-pypi-"));
     const date = "2026-11-26";
